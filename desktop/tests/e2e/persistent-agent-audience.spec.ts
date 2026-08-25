@@ -211,6 +211,12 @@ test("the mention picker inserts separately targeted agent instructions", async 
       readOutgoingMentionPubkeys(page, "@Morgarita review A, @Vogue review B"),
     )
     .toEqual(expect.arrayContaining([AGENT_A, AGENT_B]));
+  await expect(
+    composer.getByTestId(`composer-address-lock-${AGENT_A}`),
+  ).toHaveCount(0);
+  await expect(
+    composer.getByTestId(`composer-address-lock-${AGENT_B}`),
+  ).toHaveCount(0);
 });
 
 test("primary+Shift+Enter opens the picker, then pins the highlighted agent", async ({
