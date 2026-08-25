@@ -31,6 +31,19 @@ async function automaticallyMention(
   await composer.locator("[data-mention-picker-trigger]").click();
 }
 
+async function enableAutomaticMentionPersistence(
+  composer: ReturnType<typeof channelComposer>,
+) {
+  await composer.locator("[data-mention-picker-trigger]").click();
+  await composer.getByTestId("mention-options-trigger").click();
+  const toggle = composer.getByTestId("mention-keep-agents-pinned-toggle");
+  await expect(toggle).toHaveAttribute("data-state", "unchecked");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("data-state", "checked");
+  await composer.getByTestId("message-input").press("Escape");
+  await expect(composer.getByTestId("mention-autocomplete")).toHaveCount(0);
+}
+
 async function openGeneral(page: Page) {
   await page.goto(`/#/channels/${CHANNEL_ID}`, {
     waitUntil: "domcontentloaded",
@@ -415,6 +428,7 @@ test("a manually mentioned agent becomes selected after the message sends", asyn
   await openGeneral(page);
 
   const composer = channelComposer(page);
+  await enableAutomaticMentionPersistence(composer);
   const input = composer.getByTestId("message-input");
   await input.fill("@Mor");
   await expect(composer.getByTestId("mention-autocomplete")).toBeVisible();
@@ -464,6 +478,7 @@ test("the auto-pin toast can undo and the picker can restore the agent", async (
   await openGeneral(page);
 
   const composer = channelComposer(page);
+  await enableAutomaticMentionPersistence(composer);
   const input = composer.getByTestId("message-input");
   await input.fill("@Mor");
   await expect(composer.getByTestId("mention-autocomplete")).toBeVisible();
@@ -498,7 +513,10 @@ test("the auto-pin toast can undo and the picker can restore the agent", async (
   await composer.locator("[data-mention-picker-trigger]").click();
   await composer
     .getByTestId("mention-autocomplete")
-    .getByRole("button", { name: "Mention Morgarita", exact: true })
+    .getByRole("button", {
+      name: "Automatically mention Morgarita",
+      exact: true,
+    })
     .click();
   await expect(input).toHaveText("");
   await expect(
