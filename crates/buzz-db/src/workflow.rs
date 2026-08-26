@@ -309,9 +309,20 @@ pub async fn create_workflow(
 
 /// Insert or update a workflow at the caller-supplied NIP-33 `d`-tag UUID.
 ///
+/// The `enabled` column is derived from the definition's top-level
+/// `"enabled"` field: a definition published with `"enabled": false` lands in
+/// the DB disabled and never reaches the trigger paths
+/// ([`list_enabled_channel_workflows`], [`list_all_enabled_workflows`]).
+/// Omitting the field keeps the historical default of enabled, and
+/// republishing flips the column in both directions.
+///
 /// Updates are allowed only when the existing row has the same owner and
 /// channel. That keeps a learned workflow UUID from becoming a cross-user or
 /// cross-channel overwrite primitive while still making retries idempotent.
+///
+/// NOTE: this mutates trigger behavior, so callers must invalidate the relay's
+/// per-channel `WorkflowEngine` cache (see [`update_workflow`]); the event
+/// ingest path already does.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_workflow(
     pool: &PgPool,
@@ -327,11 +338,13 @@ pub async fn upsert_workflow(
         r#"
         INSERT INTO workflows
             (community_id, id, name, owner_pubkey, channel_id, definition, definition_hash, status, enabled)
-        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, 'active', TRUE)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, 'active',
+                COALESCE(($6::jsonb->>'enabled')::boolean, TRUE))
         ON CONFLICT (community_id, id) DO UPDATE
         SET name = EXCLUDED.name,
             definition = EXCLUDED.definition,
             definition_hash = EXCLUDED.definition_hash,
+            enabled = COALESCE((EXCLUDED.definition->>'enabled')::boolean, TRUE),
             updated_at = NOW()
         WHERE workflows.owner_pubkey = EXCLUDED.owner_pubkey
           AND workflows.channel_id IS NOT DISTINCT FROM EXCLUDED.channel_id
@@ -1936,6 +1949,112 @@ mod tests {
         assert_eq!(
             winners, 1,
             "exactly one task must win the claim race for (workflow_id, scheduled_for)"
+        );
+    }
+
+    /// A definition published with `"enabled": false` must land disabled: the
+    /// row's `enabled` column reads FALSE and neither trigger path
+    /// ([`list_enabled_channel_workflows`], [`list_all_enabled_workflows`])
+    /// returns it. Republishing flips the column both ways, and omitting the
+    /// field keeps the historical default of TRUE. Regression for the upsert
+    /// that hardcoded `enabled = TRUE` on INSERT and never touched the column
+    /// on conflict — a "muted" workflow kept firing on every schedule window.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn upsert_derives_enabled_column_from_definition() {
+        let pool = setup_pool().await;
+
+        let community = make_community(&pool).await;
+        let owner = vec![0xa1; 32];
+        ensure_user(&pool, community, &owner)
+            .await
+            .expect("ensure owner");
+        let channel_id = make_channel(&pool, community, &owner).await;
+        let workflow_id = Uuid::new_v4();
+
+        let muted = r#"{"trigger":{"on":"schedule"},"steps":[],"enabled":false}"#;
+        let unmuted = r#"{"trigger":{"on":"schedule"},"steps":[]}"#;
+
+        // First publish: muted definition -> column FALSE, invisible to both
+        // trigger paths.
+        upsert_workflow(
+            &pool,
+            community,
+            workflow_id,
+            Some(channel_id),
+            &owner,
+            "wf-muted",
+            muted,
+            &[0u8; 32],
+        )
+        .await
+        .expect("initial upsert ok");
+        let record = get_workflow(&pool, community, workflow_id)
+            .await
+            .expect("get after initial upsert");
+        assert!(
+            !record.enabled,
+            "a definition published with enabled:false must land disabled"
+        );
+        let sched = list_all_enabled_workflows(&pool).await.expect("list ok");
+        assert!(
+            sched.iter().all(|w| w.id != workflow_id),
+            "disabled workflow must not reach the scheduler"
+        );
+        let chan = list_enabled_channel_workflows(&pool, community, channel_id)
+            .await
+            .expect("channel list ok");
+        assert!(
+            chan.iter().all(|w| w.id != workflow_id),
+            "disabled workflow must not reach event triggers"
+        );
+
+        // Republish without the field: COALESCE default re-enables.
+        upsert_workflow(
+            &pool,
+            community,
+            workflow_id,
+            Some(channel_id),
+            &owner,
+            "wf-muted",
+            unmuted,
+            &[1u8; 32],
+        )
+        .await
+        .expect("re-enable upsert ok");
+        let record = get_workflow(&pool, community, workflow_id)
+            .await
+            .expect("get after re-enable");
+        assert!(
+            record.enabled,
+            "republishing a definition without the field restores the default"
+        );
+        let sched = list_all_enabled_workflows(&pool).await.expect("list ok");
+        assert!(
+            sched.iter().any(|w| w.id == workflow_id),
+            "re-enabled workflow must be visible to the scheduler"
+        );
+
+        // Republish with explicit false again: muting a live workflow must
+        // actually stop it (the production bug direction).
+        upsert_workflow(
+            &pool,
+            community,
+            workflow_id,
+            Some(channel_id),
+            &owner,
+            "wf-muted",
+            muted,
+            &[2u8; 32],
+        )
+        .await
+        .expect("mute upsert ok");
+        let record = get_workflow(&pool, community, workflow_id)
+            .await
+            .expect("get after mute");
+        assert!(
+            !record.enabled,
+            "republishing with enabled:false must disable a live workflow"
         );
     }
 
